@@ -211,7 +211,7 @@ class OffsetEngine:
 
     def _is_movy_request(self, url: str, headers: dict | None = None) -> bool:
         u = str(url).lower()
-        if any(k in u for k in ("wecollege", "goldenkite", "vividstone", "zenoak", "mildtrail", "movy.sx", "racz.to", "vidy.st")):
+        if any(k in u for k in ("wecollege", "goldenkite", "warmsquare", "vividstone", "zenoak", "mildtrail", "movy.sx", "racz.to", "vidy.st")):
             return True
         if headers:
             for k, v in headers.items():
@@ -252,6 +252,8 @@ class OffsetEngine:
                 req_headers["Referer"] = "https://www.racz.to/"
             if not any(k.lower() == "user-agent" for k in req_headers):
                 req_headers["User-Agent"] = MOVY_UA
+            if not any(k.lower() == "accept-language" for k in req_headers):
+                req_headers["Accept-Language"] = "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7"
         elif is_cinejoy:
             req_headers = dict(headers or {})
             if not any(k.lower() == "origin" for k in req_headers):

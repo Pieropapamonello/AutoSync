@@ -29,6 +29,13 @@ def test_quality_of():
     assert quality_of("unknown") is None
 
 
+def test_movy_headers_accept_language_and_origin():
+    h = movy_headers("https://www.racz.to/it")
+    assert h["Origin"] == "https://www.racz.to"
+    assert h["Referer"] == "https://www.racz.to/"
+    assert "Accept-Language" in h and h["Accept-Language"]
+
+
 def test_parse_media_key_movie():
     async def _run():
         is_movie, tmdb_id, imdb_id, s, ep, title, year = await parse_media_key("movie:tt0816692:0:0")

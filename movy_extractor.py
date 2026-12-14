@@ -69,10 +69,12 @@ def get_fallback_proxies() -> list[str]:
 
 
 def movy_headers(site: str = MOVY_SITE) -> dict[str, str]:
-    origin = site.rstrip("/")
+    parsed = urllib.parse.urlparse(str(site or MOVY_SITE))
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else MOVY_SITE
     return {
         "User-Agent": MOVY_UA,
         "Accept": "*/*",
+        "Accept-Language": "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7",
         "Origin": origin,
         "Referer": f"{origin}/",
     }

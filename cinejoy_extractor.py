@@ -1,6 +1,10 @@
+import asyncio
 import base64
+import json
 import logging
+import os
 import re
+import time
 import urllib.parse
 from urllib.parse import urljoin
 
@@ -13,6 +17,19 @@ logger = logging.getLogger(__name__)
 CINEJOY_API = "https://api.wing.st"
 CINEJOY_ORIGIN = "https://cinejoy.pk"
 ENCDEC_API = "https://enc-dec.app/api"
+
+_REQUEST_RANDOM_BYTES = 44
+_RESPONSE_KEY_BYTES = 32
+_EPHEMERAL_PUBLIC_OFFSET = 33
+_REQUEST_BODY_OFFSET = 98
+_RESPONSE_IV_BYTES = 12
+_PROTOCOL_LABEL = b"lumen-gate-v2"
+_WASM_TTL_SECONDS = 3600.0
+
+_wasm_engine = None
+_wasm_module = None
+_wasm_loaded_at = 0.0
+_wasm_lock = asyncio.Lock()
 
 
 def cinejoy_headers() -> dict[str, str]:
@@ -139,6 +156,168 @@ async def _fetch_master_text(url: str, headers: dict[str, str], warp_proxy: str 
         return resp.text
 
 
+async def _get_wasm_module(client: httpx.AsyncClient, force_refresh: bool = False):
+    """Fetch and compile api.wing.st/crush.wasm into an in-memory wasmtime Module."""
+    global _wasm_engine, _wasm_module, _wasm_loaded_at
+    now = time.monotonic()
+    if not force_refresh and _wasm_module is not None and (now - _wasm_loaded_at) < _WASM_TTL_SECONDS:
+        return _wasm_engine, _wasm_module
+
+    async with _wasm_lock:
+        now = time.monotonic()
+        if not force_refresh and _wasm_module is not None and (now - _wasm_loaded_at) < _WASM_TTL_SECONDS:
+            return _wasm_engine, _wasm_module
+
+        import wasmtime
+
+        resp = await client.get(
+            f"{CINEJOY_API}/crush.wasm",
+            headers={**cinejoy_headers(), "Cache-Control": "no-store"},
+        )
+        resp.raise_for_status()
+        if _wasm_engine is None:
+            _wasm_engine = wasmtime.Engine()
+        _wasm_module = wasmtime.Module(_wasm_engine, resp.content)
+        _wasm_loaded_at = time.monotonic()
+        return _wasm_engine, _wasm_module
+
+
+def _seal_request_wasm(engine, module, path: str, payload: dict) -> dict:
+    """Invoke crush.wasm seal_request synchronously inside wasmtime."""
+    import wasmtime
+
+    store = wasmtime.Store(engine)
+    instance = wasmtime.Instance(store, module, [])
+    exports = instance.exports(store)
+    memory = exports["memory"]
+    alloc = exports["alloc"]
+    dealloc = exports["dealloc"]
+    seal_request = exports["seal_request"]
+
+    req_bytes = json.dumps({"path": path, "payload": payload}, separators=(",", ":")).encode("utf-8")
+    rand_bytes = os.urandom(_REQUEST_RANDOM_BYTES)
+    capacity = len(req_bytes) + 512
+
+    req_ptr = alloc(store, len(req_bytes))
+    rand_ptr = alloc(store, len(rand_bytes))
+    out_ptr = alloc(store, capacity)
+    if not req_ptr or not rand_ptr or not out_ptr:
+        if req_ptr:
+            dealloc(store, req_ptr, len(req_bytes))
+        if rand_ptr:
+            dealloc(store, rand_ptr, len(rand_bytes))
+        if out_ptr:
+            dealloc(store, out_ptr, capacity)
+        raise RuntimeError("Cinejoy WASM allocation failed")
+
+    try:
+        memory.write(store, req_bytes, req_ptr)
+        memory.write(store, rand_bytes, rand_ptr)
+        length = int(seal_request(store, req_ptr, len(req_bytes), rand_ptr, len(rand_bytes), out_ptr, capacity))
+        if length < _REQUEST_BODY_OFFSET or length > capacity:
+            raise RuntimeError(f"Cinejoy WASM seal failed ({length})")
+        sealed = bytes(memory.read(store, out_ptr, out_ptr + length))
+        return {
+            "response_key": sealed[:_RESPONSE_KEY_BYTES],
+            "key_id": sealed[_RESPONSE_KEY_BYTES],
+            "ephemeral_public": sealed[_EPHEMERAL_PUBLIC_OFFSET:_REQUEST_BODY_OFFSET],
+            "body": sealed[_REQUEST_BODY_OFFSET:],
+        }
+    finally:
+        dealloc(store, req_ptr, len(req_bytes))
+        dealloc(store, rand_ptr, len(rand_bytes))
+        dealloc(store, out_ptr, capacity)
+
+
+def _decrypt_response_wasm(encrypted: bytes, context: dict) -> dict:
+    """Decrypt api.wing.st/g AES-256-GCM response payload."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if len(encrypted) < _RESPONSE_IV_BYTES + 16:
+        raise RuntimeError("Cinejoy response too short")
+    aad = _PROTOCOL_LABEL + bytes([0, 2, context["key_id"]]) + context["ephemeral_public"]
+    iv = encrypted[:_RESPONSE_IV_BYTES]
+    ciphertext = encrypted[_RESPONSE_IV_BYTES:]
+    clear = AESGCM(context["response_key"]).decrypt(iv, ciphertext, aad)
+    return json.loads(clear.decode("utf-8"))
+
+
+async def resolve_cinejoy_wasm(
+    server: str,
+    tmdb: str,
+    media_type: str = "movie",
+    season: int | None = None,
+    episode: int | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> dict:
+    """Resolve Cinejoy stream payload directly via api.wing.st/crush.wasm + AES-GCM (fast, no enc-dec.app)."""
+    is_movie = str(media_type or "movie").lower() == "movie"
+    route = "movie" if is_movie else "series"
+    payload = {"tmdb": str(tmdb).strip()}
+    if not is_movie:
+        if not season or not episode or int(season) < 1 or int(episode) < 1:
+            raise ValueError("Cinejoy season/episode required for series")
+        payload["season"] = str(int(season))
+        payload["episode"] = str(int(episode))
+
+    path = f"/{str(server).strip()}/{route}"
+    headers = cinejoy_headers()
+
+    async def _run_with_client(c: httpx.AsyncClient) -> dict:
+        last_err = None
+        for force_refresh in (False, True):
+            try:
+                engine, module = await _get_wasm_module(c, force_refresh=force_refresh)
+                ctx = _seal_request_wasm(engine, module, path, payload)
+                wing_resp = await c.post(
+                    f"{CINEJOY_API}/g",
+                    content=ctx["body"],
+                    headers={**headers, "Content-Type": "text/plain;charset=UTF-8"},
+                )
+                wing_resp.raise_for_status()
+                return _decrypt_response_wasm(wing_resp.content, ctx)
+            except Exception as exc:
+                last_err = exc
+                if force_refresh:
+                    raise
+        raise last_err
+
+    if client is not None:
+        return await _run_with_client(client)
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as own_client:
+        return await _run_with_client(own_client)
+
+
+async def _resolve_cinejoy_encdec(
+    client: httpx.AsyncClient,
+    params: dict,
+    headers: dict[str, str],
+) -> dict:
+    """Legacy fallback via enc-dec.app when local WASM resolution fails."""
+    target_url = f"{CINEJOY_API}/?{urllib.parse.urlencode(params)}"
+    enc_url = f"{ENCDEC_API}/enc-cinejoy?url={urllib.parse.quote(target_url, safe='')}"
+    enc_resp = await client.get(enc_url, headers={"User-Agent": MOVY_UA})
+    enc_resp.raise_for_status()
+    sealed = (enc_resp.json() or {}).get("result") or {}
+    if not sealed.get("data") or "state" not in sealed:
+        return {}
+
+    wing_resp = await client.post(
+        f"{CINEJOY_API}/g",
+        content=_b64url_decode(sealed["data"]),
+        headers={**headers, "Content-Type": "text/plain;charset=UTF-8"},
+    )
+    wing_resp.raise_for_status()
+
+    dec_resp = await client.post(
+        f"{ENCDEC_API}/dec-cinejoy",
+        json={"text": _b64url_encode(wing_resp.content), "state": sealed["state"]},
+        headers={"Content-Type": "application/json", "User-Agent": MOVY_UA},
+    )
+    dec_resp.raise_for_status()
+    return (dec_resp.json() or {}).get("result") or {}
+
+
 async def extract_cinejoy_stream(
     media_key: str,
     preferred_server: str | None = None,
@@ -181,28 +360,19 @@ async def extract_cinejoy_stream(
                 params["episode"] = str(episode)
 
             try:
-                target_url = f"{CINEJOY_API}/?{urllib.parse.urlencode(params)}"
-                enc_url = f"{ENCDEC_API}/enc-cinejoy?url={urllib.parse.quote(target_url, safe='')}"
-                enc_resp = await client.get(enc_url, headers={"User-Agent": MOVY_UA})
-                enc_resp.raise_for_status()
-                sealed = (enc_resp.json() or {}).get("result") or {}
-                if not sealed.get("data") or "state" not in sealed:
-                    continue
-
-                wing_resp = await client.post(
-                    f"{CINEJOY_API}/g",
-                    content=_b64url_decode(sealed["data"]),
-                    headers={**headers, "Content-Type": "text/plain;charset=UTF-8"},
-                )
-                wing_resp.raise_for_status()
-
-                dec_resp = await client.post(
-                    f"{ENCDEC_API}/dec-cinejoy",
-                    json={"text": _b64url_encode(wing_resp.content), "state": sealed["state"]},
-                    headers={"Content-Type": "application/json", "User-Agent": MOVY_UA},
-                )
-                dec_resp.raise_for_status()
-                opened = (dec_resp.json() or {}).get("result") or {}
+                opened = None
+                try:
+                    opened = await resolve_cinejoy_wasm(
+                        server=server_name,
+                        tmdb=str(tmdb_id),
+                        media_type="movie" if is_movie else "series",
+                        season=None if is_movie else season,
+                        episode=None if is_movie else episode,
+                        client=client,
+                    )
+                except Exception as wasm_exc:
+                    logger.debug("Cinejoy WASM failed on %s (%s), falling back to enc-dec.app", server_name, wasm_exc)
+                    opened = await _resolve_cinejoy_encdec(client, params, headers)
                 streams = ((opened.get("data") or {}).get("stream")) or []
             except Exception as exc:
                 logger.debug("Cinejoy server %s extraction failed: %s", server_name, exc)

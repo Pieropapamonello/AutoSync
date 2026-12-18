@@ -2,10 +2,11 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from cinejoy_extractor import resolve_cinejoy_wasm
 from offset_engine import OffsetEngine
 import plugin_jobs
 
@@ -54,3 +55,31 @@ async def health():
         "service": "AutoSync",
         "version": "1.0.0",
     }
+
+
+@app.get("/cinejoy/resolve")
+async def cinejoy_resolve(
+    server: str,
+    tmdb: str,
+    type: str = "movie",
+    season: int | None = None,
+    episode: int | None = None,
+):
+    if not server.strip() or not tmdb.strip().isdigit():
+        raise HTTPException(status_code=400, detail="Invalid server or tmdb id")
+    try:
+        opened = await resolve_cinejoy_wasm(
+            server=server.strip(),
+            tmdb=tmdb.strip(),
+            media_type=type,
+            season=season,
+            episode=episode,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Cinejoy WASM resolve failed: {exc}") from exc
+    return JSONResponse(
+        content={"status": 200, "result": opened},
+        headers={"Cache-Control": "no-store"},
+    )

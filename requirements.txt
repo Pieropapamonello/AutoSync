@@ -4,3 +4,5 @@ uvicorn
 numpy
 curl_cffi
 pytest
+wasmtime
+cryptography

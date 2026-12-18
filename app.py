@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from cinejoy_extractor import resolve_cinejoy_wasm
 from offset_engine import OffsetEngine
+import pacc_redirect
 import plugin_jobs
 
 
@@ -46,6 +47,8 @@ app.add_middleware(
 
 # Mount plugin jobs router (/plugin/jobs, /plugin/status, /plugin/queue, etc.)
 app.include_router(plugin_jobs.router)
+# Mount zero-video-byte PaCC 302 session-refresh router (/pacc/...)
+app.include_router(pacc_redirect.router)
 
 
 @app.get("/health")
